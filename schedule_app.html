@@ -2512,10 +2512,25 @@ function recalcDaySched(ds, list){
   var blocks = (ds.calBlocks||[]).filter(function(b){ return !b.isReservation; });
   var floorMin = Math.max(ds.startMin, 8*60+30); // 時間指定のない案件は8:30より前に入れない
   var cur = ds.startMin, prevAdr = ds.startAdr, prevC = null;
+  // 場所つきのカレンダー予定（立ち寄り先）。予定より後になる案件は、予定の場所から向かう
+  var stops = blocks.filter(function(b){ return b.isStop; }).sort(function(a,b){ return a.start - b.start; });
+  var si = 0;
   list.forEach(function(c){
-    var t = _dayTrv(ds, prevAdr, prevC, c.adr, c);
-    var arrived = cur + t;
-    var st;
+    var t, arrived, st;
+    calc();
+    while(si < stops.length){
+      var s = stops[si];
+      if(!(st >= s.end || st + c.dur + _dayTrv(ds, c.adr, c, s.location, s) > s.start)) break;
+      cur = Math.max(cur + _dayTrv(ds, prevAdr, prevC, s.location, s), _blkResume(s));
+      prevAdr = s.location; prevC = {lat:s.lat, lng:s.lng};
+      si++;
+      calc();
+    }
+    c.trv = t; c.st = st; c.wait = Math.max(0, st - arrived);
+    cur = st + c.dur; prevAdr = c.adr; prevC = c;
+    function calc(){
+    t = _dayTrv(ds, prevAdr, prevC, c.adr, c);
+    arrived = cur + t;
     if(c.pin != null){
       st = Math.max(arrived, c.pin); // 📌ピンは休憩で動かさない
     } else {
@@ -2533,8 +2548,7 @@ function recalcDaySched(ds, list){
         if(rg){ st = rg.e; moved = true; }
       }
     }
-    c.trv = t; c.st = st; c.wait = Math.max(0, st - arrived);
-    cur = st + c.dur; prevAdr = c.adr; prevC = c;
+    }
   });
   return list;
 }
@@ -3609,13 +3623,22 @@ function extractCreativeWindows(sched, startMin, calBlocks){
     var from = sched[i-1].st + sched[i-1].dur;
     var to = c.st, t = c.trv||0;
     var busy = breaks.filter(function(b){ return b.start < to && b.end > from; }).map(function(b){ return {start:b.start, end:b.end}; });
-    var driveFirst = !busy.length || busy.every(function(b){ return from + t <= b.start; });
+    // 間にカレンダーの予定（立ち寄り先）がある時：予定への移動と予定の時間は空き時間に数えない。次の訪問へは予定の場所から走る
+    var df = from, _pvC = sched[i-1];
+    (calBlocks||[]).filter(function(b){ return b.isStop && b.start >= from && b.start < to; })
+      .sort(function(a,b){ return a.start - b.start; }).forEach(function(s){
+        var tin = _dayTrv({spd:parseInt((document.getElementById('sspd')||{}).value)||40}, _pvC.adr || _pvC.location, _pvC, s.location, s);
+        busy.push({start:Math.max(df, s.start - tin), end:s.end});
+        df = Math.max(df, s.end); _pvC = s;
+      });
+    var driveFirst = !busy.length || busy.every(function(b){ return df + t <= b.start || b.end <= df; });
     // 移動が休憩をまたぐ時は、休憩の分も含めて到着から逆算する（走る時間と休憩は空き時間に数えない）
-    var _span = busy.filter(function(b){ return b.start >= from && from + t > b.start; }).reduce(function(n,b){ return n + (b.end - b.start); }, 0);
-    busy.push(driveFirst ? {start:from, end:from+t} : {start:to-t-_span, end:to});
+    var _span = busy.filter(function(b){ return b.start >= df && df + t > b.start; }).reduce(function(n,b){ return n + (b.end - b.start); }, 0);
+    busy.push(driveFirst ? {start:df, end:df+t} : {start:to-t-_span, end:to});
     busy.sort(function(a,b){ return a.start - b.start; });
     var cur = from;
     busy.forEach(function(b){
+      if(b.end <= cur) return;
       if(b.start - cur >= THRESHOLD) windows.push({start:cur, end:b.start, duration:b.start-cur});
       cur = Math.max(cur, b.end);
     });
@@ -3992,6 +4015,11 @@ function fmt(m){
 // 本日納期案件は窓を過ぎていてもtimedAvailに入れてASAP救済対象とする（当日絶対配置）
 function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effectiveDayEnd, isNextDay, freeStartMin){
   calBlocks = calBlocks || [];
+  // 場所つきのカレンダー予定（isStop）は「時刻が決まった立ち寄り先」として道順に入れる。
+  // 前の訪問先から予定の場所へ移動し、終わったらそこから次の案件へ向かう。
+  // 計算の間だけ📌ピンと同じ扱いの仮の案件にして、返す前に外す（結果には案件だけが残る）。
+  var _calStops = calBlocks.filter(function(b){ return b.isStop; });
+  if(_calStops.length) calBlocks = calBlocks.filter(function(b){ return !b.isStop; });
 
   // ===== モード判定 =====
   var isDeadlineMode = !!window._deadlineMode;
@@ -4046,6 +4074,12 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
     });
   }
 
+  if(_calStops.length){
+    pool = pool.concat(_calStops.map(function(b, i){
+      return {id:'__cal__'+i, adr:b.location, lat:b.lat, lng:b.lng, pin:b.start, dur:_blkResume(b) - b.start, isCal:true, d2:'', tm:''};
+    }));
+  }
+
   // ── 休日判定でtimedPoolを分類 ──
   var timedAvail = [];   // 今日訪問できる時間指定案件
   var timedNG    = [];   // 今日は訪問不可（平日→休日、休日→平日）
@@ -4093,7 +4127,15 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
   // ②早朝窓(wEnd≤9:00) - fillFreeでcurが進む前に処理
   // ③早朝優先(ely)
   // ④時刻順 → 納期順
+  // その日の最初の立ち寄り先（早朝案件の並び順に使う）
+  var _firstStop = timedAvail.filter(function(c){ return c.isCal; }).sort(function(a,b){ return a.pin - b.pin; })[0] || null;
   timedAvail.sort(function(a,b){
+    // カレンダーの予定は、時間指定の案件とも時刻の早い方から（予定より前の枠の案件を先に試す）
+    if(a.isCal || b.isCal){
+      var _ca = a.pin!=null ? a.pin : TM_RANGE[a.tm][0], _cb = b.pin!=null ? b.pin : TM_RANGE[b.tm][0];
+      if(_ca !== _cb) return _ca - _cb;
+      return a.isCal ? -1 : b.isCal ? 1 : 0;
+    }
     // 早朝案件と📌ピンは時刻の早い方から（遅い時刻のピンを先に処理すると早朝案件が入らなくなる）
     var _ae = a.pin==null && a.tm && TM_RANGE[a.tm] && TM_RANGE[a.tm][1] <= 9*60;
     var _be = b.pin==null && b.tm && TM_RANGE[b.tm] && TM_RANGE[b.tm][1] <= 9*60;
@@ -4105,6 +4147,15 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
     var bIsEarly = !b.pin && b.tm && TM_RANGE[b.tm] && TM_RANGE[b.tm][1] <= 9*60;
     if(aIsEarly && !bIsEarly) return -1;
     if(!aIsEarly && bIsEarly) return 1;
+    // カレンダーの予定に立ち寄る日の早朝案件は、その予定の場所に近いものから入れる
+    // （例：宮崎市の予定の日は宮崎市の早朝案件、垂水の予定の日は都城の早朝案件）。
+    // 今日行かないと納期に間に合わない案件は、近さより先
+    if(aIsEarly && bIsEarly && _firstStop){
+      var _am = _dStr && isMustVisitOnDate(a, _dStr) ? 0 : 1, _bm = _dStr && isMustVisitOnDate(b, _dStr) ? 0 : 1;
+      if(_am !== _bm) return _am - _bm;
+      var _an = trv(a.adr, a, _firstStop.adr, _firstStop), _bn = trv(b.adr, b, _firstStop.adr, _firstStop);
+      if(Math.abs(_an - _bn) > 10) return _an - _bn;
+    }
     if(a.ely && !b.ely) return -1;
     if(!a.ely && b.ely) return 1;
     var aT = a.pin!=null ? a.pin : (TM_RANGE[a.tm] ? TM_RANGE[a.tm][0] : 9999);
@@ -4180,6 +4231,17 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
       }
     }
   }
+
+  // この案件を st に入れると、後のカレンダーの予定に間に合わなくなるか
+  function _calMiss(c, st){
+    if(!_calStops.length || c.isCal) return false;
+    return timedAvail.some(function(tc){
+      return tc.isCal && !placed[tc.id] && st + c.dur + trv(c.adr, c, tc.adr, tc) > tc.pin;
+    });
+  }
+  var _asapLater = [];   // 予定に間に合わなくなるので、予定のあとで入れ直す案件
+  var _timedLater = [];  // 同じ理由で後回しにした時間指定の案件
+  var _noDefer = false;
 
   // ブロック衝突チェック（自分自身の予約枠は除外）
   // tcId: 自分の案件ID（指定時はその案件用の予約ブロックを衝突対象外とする）
@@ -4348,6 +4410,12 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
       var t = trv(prev, prevC, next.adr, next);
       var st = Math.max(cur+t, FREE_START);
 
+      // カレンダーの予定の前を埋めている時は、締切に収まらない案件のために休憩明けまで時刻を進めない
+      // （進めると予定に遅れて着く計算になる）
+      if(_fillGuard && _fillGuard.tc.isCal && st + next.dur > deadline){
+        skip[baseId(next.id)] = true;
+        continue;
+      }
       // ── 案件がブロックにかかる場合はブロック後にジャンプして再試行 ──
       var blockConflict = null;
       for(var cj=0; cj<calBlocks.length; cj++){
@@ -4374,6 +4442,11 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
         skip[baseId(next.id)] = true;
         continue;
       }
+      // 寄るとカレンダーの予定に間に合わなくなる案件は選ばない
+      if(_calMiss(next, st)){
+        skip[baseId(next.id)] = true;
+        continue;
+      }
 
       if(st+next.dur <= deadline){
         if(cur < FREE_START && !sched.length) cur = FREE_START;
@@ -4395,7 +4468,7 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
           });
           var tFit=trv(prev,prevC,bestFit.adr,bestFit);
           var stFit=Math.max(cur+tFit,FREE_START);
-          if(stFit+bestFit.dur<=deadline && !(_dStr && regHit(bestFit,_dStr,stFit,bestFit.dur))
+          if(stFit+bestFit.dur<=deadline && !(_dStr && regHit(bestFit,_dStr,stFit,bestFit.dur)) && !_calMiss(bestFit, stFit)
               && !(_fillGuard && stFit + bestFit.dur + trv(bestFit.adr, bestFit, _fillGuard.tc.adr, _fillGuard.tc) > _fillGuard.latest)){
             place(bestFit,stFit);
             skip={};
@@ -4470,7 +4543,7 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
   calBlocks.sort(function(a,b){ return a.start - b.start; });
 
   // ── メインループ：時間指定案件を処理 ──
-  timedAvail.forEach(function(tc, _tcIdx){
+  function _handleTimed(tc, _tcIdx){
     if(placed[tc.id] || placed[baseId(tc.id)]) return;
     _timedTried[tc.id] = true;
 
@@ -4523,6 +4596,8 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
         arrive = cur + trvToPin;
         stPin = (arrive <= tc.pin) ? tc.pin : arrive;
       }
+      // カレンダーの予定に遅れて着く時は、終わりの時刻は変えない（滞在を短くする）
+      if(tc.isCal && stPin > tc.pin) tc = Object.assign({}, tc, {dur: Math.max(0, tc.pin + tc.dur - stPin)});
       if(stPin + tc.dur <= DAY_END) place(tc, stPin);
       return;
     }
@@ -4543,11 +4618,11 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
       if(arriveE <= wLatestArrival){
         var stE = Math.max(wStart, arriveE);
         var eBlocked = blockHits(stE, tc.dur, tc.id) != null;
-        if(!eBlocked && stE + tc.dur <= wEnd){ place(tc, stE); return; }
+        if(!eBlocked && stE + tc.dur <= wEnd && !_calMiss(tc, stE)){ place(tc, stE); return; }
       } else if(earlyDepart >= cur){
         var stE2 = wStart;
         var eBlocked2 = blockHits(stE2, tc.dur, tc.id) != null;
-        if(!eBlocked2 && stE2 + tc.dur <= wEnd){ place(tc, stE2); return; }
+        if(!eBlocked2 && stE2 + tc.dur <= wEnd && !_calMiss(tc, stE2)){ place(tc, stE2); return; }
       }
       if(isDeadlineToday(tc)) _placeASAP(tc);
       return;
@@ -4561,7 +4636,7 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
       // 予約時刻に間に合う（cur + 移動時間 <= 予約時刻）かつ窓内であれば予約時刻に配置
       if(cur + _trvR <= rst && rst + tc.dur <= wEnd && rst >= FREE_START){
         // 自分の予約枠以外のブロックと衝突しないか念のためチェック
-        if(blockHits(rst, tc.dur, tc.id) == null){
+        if(blockHits(rst, tc.dur, tc.id) == null && !_calMiss(tc, rst)){
           place(tc, rst); // place内でcalBlocksから自分の予約枠が除去される
           return;
         }
@@ -4621,11 +4696,18 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
     var tcBlocked = blockHits(st, tc.dur, tc.id) != null;
     var tcDeadline = (effectiveDayEnd && effectiveDayEnd < wEnd) ? effectiveDayEnd : wEnd;
     if(!tcBlocked && st <= wLatestArrival && st + tc.dur <= tcDeadline){
+      // 入れるとカレンダーの予定に間に合わない時は、予定のあとでもう一度試す
+      if(_calMiss(tc, st)){ if(!_noDefer && _timedLater.indexOf(tc) < 0) _timedLater.push(tc); return; }
       place(tc, st);
     } else if(isDeadlineToday(tc)){
       _placeASAP(tc);
     }
-  });
+  }
+  timedAvail.forEach(_handleTimed);
+  // カレンダーの予定のために後回しにした案件を、予定のあとの位置で入れ直す
+  _noDefer = true;
+  _timedLater.splice(0).forEach(function(tc){ _handleTimed(tc, timedAvail.length); });
+  _asapLater.splice(0).forEach(function(tc){ _placeASAP(tc); });
 
   // ── 今日納期ASAP配置ヘルパー（時間窓を妥協してでも当日配置） ──
   // 曜日チェックは timedAvail 振り分け時点で保証済みなのでここでは省略
@@ -4643,6 +4725,8 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
       if(!_hit) break;
       _st = _blkResume(_hit);
     }
+    // カレンダーの予定に間に合わなくなる時は、予定のあとで入れ直す
+    if(_calMiss(tc, _st)){ if(!_noDefer && _asapLater.indexOf(tc) < 0) _asapLater.push(tc); return; }
     // 上限判定：通常モードはFREE_DAY_END(20:15)、納期優先モードはDAY_END(22:15)
     var asapLimit = isDeadlineMode ? DAY_END : FREE_DAY_END;
     var _outW = tc.tm && TM_RANGE[tc.tm] && (_st < TM_RANGE[tc.tm][0] || _st + tc.dur > TM_RANGE[tc.tm][1]);
@@ -4833,6 +4917,9 @@ function scheduleDay(pool, startMin, startAdr, spd, targetDate, calBlocks, effec
     if(_extra < 60) break;
     sched.pop();
   }
+
+  // カレンダーの予定（仮の案件）を外す。前後の案件の時刻と移動時間は、予定の場所を通った値のまま残る
+  if(_calStops.length) sched = sched.filter(function(c){ return !c.isCal; });
 
   var consumedIds = {};
   sched.forEach(function(c){ consumedIds[c.id]=true; }); // 完全IDで管理（枝番ごとに独立）
@@ -5059,15 +5146,27 @@ function renderDay(dayNum, dStr, sched, skip, spd, startMin, isNow, calBlocks, d
   var morningCalBlock = null;
   if(calBlocks && calBlocks.length > 0){
     for(var ci=0; ci<calBlocks.length; ci++){
-      if(calBlocks[ci].start < 11*60){ morningCalBlock = calBlocks[ci]; break; }
+      // 「〜への移動中」の行は予定そのものではないので見ない
+      if(calBlocks[ci].start < 11*60 && !calBlocks[ci].isTravel && !calBlocks[ci].isReservation && !calBlocks[ci].isBreak){ morningCalBlock = calBlocks[ci]; break; }
     }
+  }
+  // 立ち寄り先の予定：先に訪問がある日は1件目の訪問、予定が最初の日は予定に間に合う時刻を出発時刻にする
+  var _stopFirst = null;
+  if(morningCalBlock && morningCalBlock.isStop){
+    if(!sched.length || sched[0].st >= morningCalBlock.start) _stopFirst = morningCalBlock;
+    morningCalBlock = null;
   }
 
   // 自宅座標（都城市南鷹尾町）を直接指定
   var HOME_POS = {lat:31.7150, lng:131.0800};
   var spd = parseInt(document.getElementById('sspd').value) || 40;
 
-  if(morningCalBlock){
+  if(_stopFirst){
+    var _sfT = _dayTrv({spd:parseInt(document.getElementById('sspd').value)||40}, startAdr || HOME_ADR, null, _stopFirst.location, _stopFirst);
+    departureTime = _stopFirst.start - _sfT;
+    if(isNow) departureTime = Math.max(departureTime, startMin);
+    departureLabel = '📅 '+_stopFirst.title+' 開始'+fmt(_stopFirst.start)+'に間に合う出発時刻（移動 約'+_sfT+'分）';
+  } else if(morningCalBlock){
     // 午前カレンダー予定がある → その開始15分前に到着できる出発時刻
     var targetArrival = morningCalBlock.start - 15; // 開始15分前に現地到着
     if(morningCalBlock.lat && morningCalBlock.lng){
@@ -5228,7 +5327,11 @@ function renderDay(dayNum, dStr, sched, skip, spd, startMin, isNow, calBlocks, d
     }
     var origin = encodeURIComponent(_originStr);
     var dest = encodeURIComponent(HOME_ADR);
-    var waypts = sched.map(function(c){ return encodeURIComponent(c.adr); });
+    // 立ち寄り先の予定も、時刻の順に道順へ入れる
+    var waypts = sched.map(function(c){ return {t:c.st, a:c.adr}; })
+      .concat(calBlocks.filter(function(b){ return b.isStop; }).map(function(b){ return {t:b.start, a:b.location}; }))
+      .sort(function(a,b){ return a.t - b.t; })
+      .map(function(x){ return encodeURIComponent(x.a); });
     // Google Maps Directions: origin/wp1/wp2/.../dest
     var routeUrl = 'https://www.google.com/maps/dir/' + origin
       + '/' + waypts.join('/') + '/' + dest;
@@ -5250,12 +5353,42 @@ function renderDay(dayNum, dStr, sched, skip, spd, startMin, isNow, calBlocks, d
     // 案件の並びの中に出す「☕ 休憩」「💻 制作可能」の行（fromMin〜toMin の間にあるもの）
     var _tlCreative = extractCreativeWindows(sched, startMin, calBlocks);
     var _tlBreaks = (calBlocks||[]).filter(function(b){ return b.isBreak; });
+    var _tlStops = (calBlocks||[]).filter(function(b){ return b.isStop; });
+    var _spdTl = {spd:spd};
+    // 立ち寄り先（場所つきのカレンダー予定）の行。前の訪問先（なければ出発地）からの移動と、着く時刻を出す
+    function stopRow(b){
+      var pv = null;
+      for(var pi = sched.length-1; pi >= 0; pi--){ if(sched[pi].st + sched[pi].dur <= b.start){ pv = sched[pi]; break; } }
+      var pvStop = _tlStops.filter(function(o){ return o !== b && o.end <= b.start && (!pv || o.end > pv.st); }).pop();
+      var fromEnd = pvStop ? pvStop.end : pv ? pv.st + pv.dur : startMin;
+      var tin = pvStop ? _dayTrv(_spdTl, pvStop.location, pvStop, b.location, b)
+              : pv ? _dayTrv(_spdTl, pv.adr, pv, b.location, b)
+              : _dayTrv(_spdTl, startAdr || HOME_ADR, null, b.location, b);
+      var arr = fromEnd + tin, late = arr > b.start;
+      return '<div class="mv"><div style="min-width:68px;text-align:right;color:#a0aec0;font-size:.72rem">▼ 移動</div>'
+        +'<div>🚗 約'+tin+'分　<span style="color:#a0aec0;font-size:.7rem">'+(pvStop?'📅 '+_regEsc(pvStop.title):pv?getArea(pv.adr):'出発地')+'→📅 予定の場所</span>'
+        +(late?'　<span style="color:#c53030;font-weight:700">⚠️ '+fmt(arr)+'着の見込み（開始に間に合いません）</span>':'')+'</div></div>'
+        +'<div class="mv" style="background:#ebf8ff;border:1.5px solid #90cdf4;border-radius:6px;margin:4px 0">'
+        +'<div style="min-width:68px;text-align:right;color:#2c5282;font-size:.72rem;font-weight:700">'+fmt(b.start)+'<br>〜'+fmt(b.end)+'</div>'
+        +'<div style="color:#2c5282;font-weight:700">📅 '+_regEsc(b.title||'予定')
+        +'<br><a href="https://maps.google.com/?q='+encodeURIComponent(b.location)+'" target="_blank" style="color:#4a90d9;font-size:.72rem;font-weight:400;text-decoration:none">📍'+_regEsc(b.location)+'</a></div>'
+        +'</div>';
+    }
+    function stopsBetween(fromMin, toMin){
+      return _tlStops.filter(function(b){ return b.start >= fromMin && b.start < toMin; });
+    }
     function gapRows(fromMin, toMin){
       var items = [];
-      _tlBreaks.forEach(function(b){ if(b.start >= fromMin && b.start < toMin) items.push({k:'brk', s:b.start, e:b.end}); });
+      _tlBreaks.forEach(function(b){
+        // 予定の時間の中に入る休憩は出さない（予定の最中）
+        if(_tlStops.some(function(o){ return b.start >= o.start && b.end <= o.end; })) return;
+        if(b.start >= fromMin && b.start < toMin) items.push({k:'brk', s:b.start, e:b.end});
+      });
       _tlCreative.forEach(function(w){ if(w.start >= fromMin && w.start < toMin) items.push({k:'cw', s:w.start, e:w.end}); });
+      stopsBetween(fromMin, toMin).forEach(function(b){ items.push({k:'stop', s:b.start, e:b.end, b:b}); });
       items.sort(function(a,b){ return a.s - b.s; });
       return items.map(function(it){
+        if(it.k === 'stop') return stopRow(it.b);
         var isB = it.k === 'brk';
         return '<div class="mv" style="background:'+(isB?'#fffbeb':'#faf5ff')+';border:1.5px dashed '+(isB?'#f6ad55':'#d6bcfa')+';border-radius:6px;margin:4px 0">'
           +'<div style="min-width:68px;text-align:right;color:'+(isB?'#c05621':'#553c9a')+';font-size:.72rem;font-weight:700">'+fmt(it.s)+'<br>〜'+fmt(it.e)+'</div>'
@@ -5308,16 +5441,27 @@ function renderDay(dayNum, dStr, sched, skip, spd, startMin, isNow, calBlocks, d
         // 移動が休憩明けになる時は、休憩・制作可能の行のあとに「移動」を出す（実際の順番どおり）
         var _gEnd = c.st+c.dur, _gr = gapRows(_gEnd, nextC.st);
         var _driveLate = _tlBreaks.some(function(b){ return b.start < nextC.st && b.end > _gEnd && _gEnd + (nextC.trv||0) > b.start; });
+        // 間に立ち寄り先の予定がある時は、予定の行を先に出し、次の訪問へは予定の場所から移動する
+        var _viaStop = stopsBetween(_gEnd, nextC.st).pop() || null;
+        if(_viaStop){
+          _driveLate = true;
+          nkm = km({lat:_viaStop.lat, lng:_viaStop.lng}, (nextC.lat&&nextC.lng)?{lat:nextC.lat,lng:nextC.lng}:getPos(nextC.adr)).toFixed(1)+'km';
+        }
         if(_driveLate) h+=_gr;
         h+='<div class="mv">'+
           '<div style="min-width:68px;text-align:right;color:#a0aec0;font-size:.72rem">▼ 移動</div>'+
           '<div>🚗 約'+sched[i+1].trv+'分　'+nkm+
           (nextC.wait>0?'　<span style="color:#d69e2e;font-size:.72rem">⏳着いて待機'+nextC.wait+'分</span>':'')+
-          '　<span style="color:#a0aec0;font-size:.7rem">'+getArea(c.adr)+'→'+getArea(nextC.adr)+'</span>'+
+          '　<span style="color:#a0aec0;font-size:.7rem">'+(_viaStop?'📅 予定の場所':getArea(c.adr))+'→'+getArea(nextC.adr)+'</span>'+
           '</div></div>';
         if(!_driveLate) h+=_gr;
       }
     });
+    // 最後の訪問のあとにある立ち寄り先の予定
+    if(sched.length){
+      var _lastEndTl = sched[sched.length-1].st + sched[sched.length-1].dur;
+      stopsBetween(_lastEndTl, 24*60).forEach(function(b){ h += stopRow(b); });
+    }
     // 最終訪問→自宅 の帰宅行
     if(sched.length > 0 && homeArrival !== null){
       var lastCForHome = sched[sched.length-1];
@@ -5954,13 +6098,22 @@ function buildAllCore(){
       });
     }
 
+    // ── 場所つきの予定は「立ち寄り先」にする（scheduleDay が道順に入れる）──
+    // 対象：座標が取れている・その日の出発より後に始まる・終業より前に始まる・日をまたがない予定。
+    // それ以外（場所なし・出発前に終わる予定など）は今までどおり「訪問を入れない時間帯」として扱う
+    calBlocks.forEach(function(b){
+      b.isStop = !!(b.location && b.lat && b.lng && !b.isCarryOver && b.end < 24*60
+        && b.start >= effectiveStartMin && b.start < effectiveDayEnd);
+    });
+    var _hasStop = calBlocks.some(function(b){ return b.isStop; });
+
     // ── カレンダー予定への移動時間をブロックとして追加 ──
     // 例：06:30に佐土原へのカレンダー予定があり移動99分なら、04:36〜06:30を移動ブロックに
     // これにより移動中の時間帯に案件が配置されなくなる
     var calBlocksExt = calBlocks.slice();
     var _fromAdrTrv = effectiveStartAdr === '__GPS__' ? '現在地(GPS)' : (effectiveStartAdr || HOME_ADR);
     calBlocks.forEach(function(b){
-      if(b.isCarryOver || b.isTravel) return;
+      if(b.isCarryOver || b.isTravel || b.isStop) return; // 立ち寄り先への移動は道順の中で計算する
       var _trvToB = 0;
       if(b.location){
         var _cached = dmGet(_fromAdrTrv, b.location);
@@ -6007,10 +6160,10 @@ function buildAllCore(){
     // → 自宅で制作してから時間指定に合わせて出発
     if(!isNow){
       // 自宅出発でない日（午前にカレンダー予定があり外出地から始まる等）は対象外
-      var _pbStartIsHome = (effectiveStartAdr === HOME_ADR);
+      var _pbStartIsHome = (effectiveStartAdr === HOME_ADR) && !_hasStop; // 予定に立ち寄る日は出発を遅らせない
       if(!_pbStartIsHome){
         if(window._pushBackInfo == null) window._pushBackInfo = {};
-        window._pushBackInfo[d] = { shouldPushBack:false, debugReason:'自宅出発でない日のため対象外（出発地='+(effectiveStartAdr||'未設定')+'）' };
+        window._pushBackInfo[d] = { shouldPushBack:false, debugReason:_hasStop ? 'カレンダーの予定に立ち寄る日のため対象外' : '自宅出発でない日のため対象外（出発地='+(effectiveStartAdr||'未設定')+'）' };
         console.log('[PushBack] Day'+d+' '+dStr+': 自宅出発でないためスキップ ('+effectiveStartAdr+')');
       } else {
         var pushBackResult = calcPushBackStart(todayPool, dStr, effectiveStartMin, effectiveStartAdr, spd, d);
@@ -6083,7 +6236,7 @@ function buildAllCore(){
     // ===== 実走ベースの後ろ倒し再計算（翌日モードのみ・自宅出発のみ） =====
     // 1回目スケジュール内に大きな wait が発生していたら、その分だけ出発を後ろ倒して再計算
     // 同日訪問不可ルール等で繰越が出る日でも、実態に基づいた正確な後ろ倒しを行うため
-    if(!isNow && !hasEarlyWindow && effectiveStartAdr === HOME_ADR && todaySch && todaySch.length > 0){
+    if(!isNow && !hasEarlyWindow && !_hasStop && effectiveStartAdr === HOME_ADR && todaySch && todaySch.length > 0){
       var PB_BUFFER = 60; // バッファ60分（calcPushBackStart内のPUSH_BACK_BUFFERと同じ）
       // 寄せ先 = 最も早い時間指定/ピン案件で、かつ wait が PB_BUFFER 超のもの
       var maxUsableWait = 0;
